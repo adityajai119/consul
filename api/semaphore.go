@@ -140,7 +140,9 @@ func (c *Client) SemaphoreOpts(opts *SemaphoreOptions) (*Semaphore, error) {
 // success, interrupted via the stopCh or an error is encountered.
 // Providing a non-nil stopCh can be used to abort the attempt.
 // On success, a channel is returned that represents our slot.
-// This channel could be closed at any time due to session invalidation,
+// If the session ends while waiting for a slot, Acquire returns
+// ErrSessionExpired.
+// The channel could be closed at any time due to session invalidation,
 // communication errors, operator intervention, etc. It is NOT safe to
 // assume that the slot is held until Release() unless the Session is specifically
 // created without any associated health checks. By default Consul sessions
@@ -253,12 +255,47 @@ WAIT:
 		return nil, err
 	}
 
-	// Attempt the acquisition
-	didSet, _, err := kv.CAS(newLock, &wOpts)
+	// Attempt the acquisition. The CAS on the lock key is not tied to a
+	// session, so in the same transaction check that our contender entry still
+	// exists for our session. Consul deletes the contender entry when the
+	// session ends, so a session that expired while we were waiting fails the
+	// check instead of getting a slot another contender can also take.
+	namespace := s.opts.Namespace
+	if namespace == "" {
+		namespace = s.c.config.Namespace
+	}
+	ops := TxnOps{
+		{KV: &KVTxnOp{
+			Verb:      KVCheckSession,
+			Key:       path.Join(s.opts.Prefix, s.lockSession),
+			Session:   s.lockSession,
+			Namespace: namespace,
+			Partition: s.c.config.Partition,
+		}},
+		{KV: &KVTxnOp{
+			Verb:      KVCAS,
+			Key:       newLock.Key,
+			Value:     newLock.Value,
+			Flags:     newLock.Flags,
+			Index:     lockPair.ModifyIndex,
+			Namespace: namespace,
+			Partition: s.c.config.Partition,
+		}},
+	}
+	didSet, txnResp, _, err := s.c.Txn().Txn(ops, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to update lock: %v", err)
 	}
 	if !didSet {
+		if txnResp != nil {
+			for _, txnErr := range txnResp.Errors {
+				if txnErr.OpIndex == 0 {
+					// Our contender entry is gone, so the session ended while we
+					// were waiting for a slot.
+					return nil, ErrSessionExpired
+				}
+			}
+		}
 		// Update failed, could have been a race with another contender,
 		// retry the operation
 		goto WAIT
